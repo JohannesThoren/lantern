@@ -486,7 +486,7 @@ pub fn admin_category(user: &User, id: i64, name: &str, perms: &[(i64, String, b
     )
 }
 
-pub fn admin_groups(user: &User, groups: &[(i64, String, i64)]) -> Page {
+pub fn admin_groups(user: &User, groups: &[(i64, String, i64, bool)]) -> Page {
     base(
         "Groups",
         Some(user),
@@ -496,9 +496,12 @@ pub fn admin_groups(user: &User, groups: &[(i64, String, i64)]) -> Page {
                 table.t {
                     thead { tr { th scope="col" { "Group" } th scope="col" { "Members" } th scope="col" {} } }
                     tbody {
-                        @for (id, name, n) in groups {
+                        @for (id, name, n, sso) in groups {
                             tr {
-                                th scope="row" { (name) }
+                                th scope="row" {
+                                    (name)
+                                    @if *sso { " " span.tag title="Created from the sign-in provider" { "SSO" } }
+                                }
                                 td { @if name == crate::db::ALL_GROUP { "all signed-in users" } @else { (n) } }
                                 td { @if name != crate::db::ALL_GROUP {
                                     form method="post" action={ "/admin/group/" (id) "/delete" } {

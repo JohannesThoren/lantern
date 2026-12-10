@@ -32,7 +32,8 @@ and, for UI changes, by looking at the page in a browser.
   and the `same_origin` middleware (CSRF check + security headers incl. CSP).
 - `oidc.rs` – single sign-on (authorization code + PKCE, state bound to a browser cookie, nonce).
   Users are matched on (`auth_provider = 'oidc'`, `external_id = sub`), **never** by username.
-  Groups from the provider's groups claim are synced to existing Lantern groups with the same name.
+  Groups from the provider's groups claim are created if missing (`groups.source = 'sso'`, optional
+  prefix filter) and memberships are replaced on every sign-in: the provider is the source of truth.
 - `articles.rs`, `files.rs`, `admin.rs` – handlers.
 - `md.rs` – Markdown → HTML. Code blocks are pulled out, highlighted with syntect, replaced by a
   nonce placeholder, the rest is sanitized with ammonia, then the highlighted blocks are put back.
@@ -73,4 +74,6 @@ Run Argon2 hashing in `tokio::task::spawn_blocking`.
 - The ID token is not signature-checked: it comes straight from the token endpoint over TLS
   (OIDC Core 3.1.3.7). Never accept an ID token from the browser.
 - SSO users have no password and no local MFA; `LANTERN_REQUIRE_MFA` only applies to local accounts.
+- `groups.source` was added after the first schema via `ALTER TABLE` in `db::open` (error ignored if it exists).
+  New columns need the same treatment, since there is no migration framework.
 - Data is not encrypted at rest by design; the README tells operators to use disk encryption.

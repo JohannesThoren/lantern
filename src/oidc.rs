@@ -31,6 +31,10 @@ pub struct OidcConfig {
     pub scopes: String,
     pub groups_claim: String,
     pub admin_group: Option<String>,
+    /// Create Lantern groups for provider groups that don't exist yet.
+    pub create_groups: bool,
+    /// Only provider groups starting with this prefix are synced (e.g. "lantern-").
+    pub group_prefix: Option<String>,
 }
 
 impl OidcConfig {
@@ -52,6 +56,11 @@ impl OidcConfig {
             scopes: var("LANTERN_OIDC_SCOPES").unwrap_or_else(|| "openid profile email groups".into()),
             groups_claim: var("LANTERN_OIDC_GROUPS_CLAIM").unwrap_or_else(|| "groups".into()),
             admin_group: var("LANTERN_OIDC_ADMIN_GROUP"),
+            create_groups: !matches!(
+                var("LANTERN_OIDC_CREATE_GROUPS").map(|v| v.to_lowercase()).as_deref(),
+                Some("false" | "0" | "no")
+            ),
+            group_prefix: var("LANTERN_OIDC_GROUP_PREFIX").map(|p| p.to_lowercase()),
         })
     }
 }
@@ -332,9 +341,28 @@ fn upsert_user(st: &AppState, cfg: &OidcConfig, sub: &str, name: &str, groups: O
     };
     if let Some(gs) = groups {
         let lower: Vec<String> = gs.iter().map(|g| g.to_lowercase()).collect();
+        if cfg.create_groups {
+            for g in gs.iter().take(MAX_SYNCED_GROUPS) {
+                let Some(name) = clean_group_name(g, cfg.group_prefix.as_deref()) else { continue };
+                let exists = tx
+                    .query_row("SELECT 1 FROM groups WHERE lower(name) = lower(?1)", [&name], |_| Ok(()))
+                    .optional()
+                    .unwrap()
+                    .is_some();
+                if !exists {
+                    tx.execute("INSERT INTO groups(name, source) VALUES (?1, 'sso')", [&name]).unwrap();
+                    db::tracing_log(&format!("created group '{name}' from {}", cfg.name));
+                }
+            }
+        }
         tx.execute("DELETE FROM user_groups WHERE user_id = ?1", [uid]).unwrap();
         for (gid, gname) in db::groups(&tx) {
-            if gname != db::ALL_GROUP && lower.contains(&gname.to_lowercase()) {
+            let lname = gname.to_lowercase();
+            let in_scope = cfg.group_prefix.as_ref().is_none_or(|p| lname.starts_with(p));
+            if gname != db::ALL_GROUP
+                && in_scope
+                && lower.iter().any(|g| g.trim().trim_start_matches('/') == lname)
+            {
                 tx.execute("INSERT INTO user_groups(user_id, group_id) VALUES (?1, ?2)", params![uid, gid])
                     .unwrap();
             }
@@ -346,4 +374,25 @@ fn upsert_user(st: &AppState, cfg: &OidcConfig, sub: &str, name: &str, groups: O
     }
     tx.commit().unwrap();
     uid
+}
+
+/// Upper bound on groups taken from one sign-in, so a huge claim can't flood the groups table.
+const MAX_SYNCED_GROUPS: usize = 100;
+
+/// Normalizes a provider group name, or returns None if it shouldn't become a Lantern group.
+/// Keycloak sends paths like "/ops"; the leading slash is dropped.
+fn clean_group_name(g: &str, prefix: Option<&str>) -> Option<String> {
+    let name = g.trim().trim_start_matches('/').trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return None;
+    }
+    if name.eq_ignore_ascii_case(db::ALL_GROUP) {
+        return None;
+    }
+    if let Some(p) = prefix {
+        if !name.to_lowercase().starts_with(p) {
+            return None;
+        }
+    }
+    Some(name.to_string())
 }

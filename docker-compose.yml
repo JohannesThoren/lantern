@@ -26,5 +26,6 @@ services:
       # LANTERN_OIDC_CLIENT_SECRET: change-me
       # LANTERN_OIDC_NAME: Authentik
       # LANTERN_OIDC_ADMIN_GROUP: lantern-admins
+      # LANTERN_OIDC_GROUP_PREFIX: lantern-   # only sync groups with this prefix
       # Hide the username/password form (SSO only):
       # LANTERN_LOCAL_LOGIN: "false"

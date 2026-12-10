@@ -123,13 +123,18 @@ pub async fn save_category(
 
 pub async fn groups(State(st): State<AppState>, AdminUser(u): AdminUser) -> Response {
     let conn = st.db.lock().unwrap();
-    let rows: Vec<(i64, String, i64)> = db::groups(&conn)
+    let rows: Vec<(i64, String, i64, bool)> = db::groups(&conn)
         .into_iter()
         .map(|(id, name)| {
-            let n: i64 = conn
-                .query_row("SELECT COUNT(*) FROM user_groups WHERE group_id = ?1", [id], |r| r.get(0))
+            let (n, sso): (i64, bool) = conn
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM user_groups WHERE group_id = ?1), source = 'sso'
+                     FROM groups WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .unwrap();
-            (id, name, n)
+            (id, name, n, sso)
         })
         .collect();
     views::admin_groups(&u, &rows).into_response()

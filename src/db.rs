@@ -108,6 +108,8 @@ pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
         );
         "#,
     )?;
+    // Added after the first schema; ignore the error when the column already exists.
+    let _ = conn.execute("ALTER TABLE groups ADD COLUMN source TEXT NOT NULL DEFAULT 'local'", []);
     conn.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [ALL_GROUP])?;
     Ok(conn)
 }
