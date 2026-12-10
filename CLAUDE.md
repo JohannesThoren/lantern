@@ -32,8 +32,9 @@ and, for UI changes, by looking at the page in a browser.
   and the `same_origin` middleware (CSRF check + security headers incl. CSP).
 - `oidc.rs` – single sign-on (authorization code + PKCE, state bound to a browser cookie, nonce).
   Users are matched on (`auth_provider = 'oidc'`, `external_id = sub`), **never** by username.
-  Groups from the provider's groups claim are created if missing (`groups.source = 'sso'`, optional
-  prefix filter) and memberships are replaced on every sign-in: the provider is the source of truth.
+  Group sync only runs when `LANTERN_OIDC_GROUP_PREFIX` is set. Provider groups with the prefix are
+  created if missing (`groups.source = 'sso'`) and the user's memberships in prefixed groups follow the
+  provider on every sign-in. Memberships in groups without the prefix are never touched.
 - `articles.rs`, `files.rs`, `admin.rs` – handlers.
 - `md.rs` – Markdown → HTML. Code blocks are pulled out, highlighted with syntect, replaced by a
   nonce placeholder, the rest is sanitized with ammonia, then the highlighted blocks are put back.

@@ -83,6 +83,10 @@ async fn main() {
         local_login: !matches!(std::env::var("LANTERN_LOCAL_LOGIN").as_deref(), Ok("false" | "0" | "no")),
         oidc: oidc::OidcConfig::from_env().map(|c| {
             eprintln!("[lantern] SSO enabled via {} (redirect URI: {})", c.issuer, c.redirect_url);
+            match &c.group_prefix {
+                Some(p) => eprintln!("[lantern] SSO group sync on for groups starting with '{p}'"),
+                None => eprintln!("[lantern] SSO group sync off – set LANTERN_OIDC_GROUP_PREFIX to turn it on"),
+            }
             Arc::new(oidc::Oidc::new(c))
         }),
     };

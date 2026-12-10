@@ -341,34 +341,43 @@ fn upsert_user(st: &AppState, cfg: &OidcConfig, sub: &str, name: &str, groups: O
     };
     if let Some(gs) = groups {
         let lower: Vec<String> = gs.iter().map(|g| g.to_lowercase()).collect();
-        if cfg.create_groups {
-            for g in gs.iter().take(MAX_SYNCED_GROUPS) {
-                let Some(name) = clean_group_name(g, cfg.group_prefix.as_deref()) else { continue };
-                let exists = tx
-                    .query_row("SELECT 1 FROM groups WHERE lower(name) = lower(?1)", [&name], |_| Ok(()))
-                    .optional()
-                    .unwrap()
-                    .is_some();
-                if !exists {
-                    tx.execute("INSERT INTO groups(name, source) VALUES (?1, 'sso')", [&name]).unwrap();
-                    db::tracing_log(&format!("created group '{name}' from {}", cfg.name));
+        // Group sync only runs with a prefix: only groups starting with it are owned by the provider.
+        // Memberships in other groups are left alone, so they can still be managed by hand.
+        if let Some(prefix) = cfg.group_prefix.as_deref() {
+            if cfg.create_groups {
+                for g in gs.iter().take(MAX_SYNCED_GROUPS) {
+                    let Some(name) = clean_group_name(g, prefix) else { continue };
+                    let exists = tx
+                        .query_row("SELECT 1 FROM groups WHERE lower(name) = lower(?1)", [&name], |_| Ok(()))
+                        .optional()
+                        .unwrap()
+                        .is_some();
+                    if !exists {
+                        tx.execute("INSERT INTO groups(name, source) VALUES (?1, 'sso')", [&name]).unwrap();
+                        db::tracing_log(&format!("created group '{name}' from {}", cfg.name));
+                    }
+                }
+            }
+            for (gid, gname) in db::groups(&tx) {
+                let lname = gname.to_lowercase();
+                if gname == db::ALL_GROUP || !lname.starts_with(prefix) {
+                    continue;
+                }
+                let member = lower.iter().any(|g| g.trim().trim_start_matches('/') == lname);
+                if member {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO user_groups(user_id, group_id) VALUES (?1, ?2)",
+                        params![uid, gid],
+                    )
+                    .unwrap();
+                } else {
+                    tx.execute("DELETE FROM user_groups WHERE user_id = ?1 AND group_id = ?2", params![uid, gid])
+                        .unwrap();
                 }
             }
         }
-        tx.execute("DELETE FROM user_groups WHERE user_id = ?1", [uid]).unwrap();
-        for (gid, gname) in db::groups(&tx) {
-            let lname = gname.to_lowercase();
-            let in_scope = cfg.group_prefix.as_ref().is_none_or(|p| lname.starts_with(p));
-            if gname != db::ALL_GROUP
-                && in_scope
-                && lower.iter().any(|g| g.trim().trim_start_matches('/') == lname)
-            {
-                tx.execute("INSERT INTO user_groups(user_id, group_id) VALUES (?1, ?2)", params![uid, gid])
-                    .unwrap();
-            }
-        }
         if let Some(admin) = &cfg.admin_group {
-            let is_admin = lower.contains(&admin.to_lowercase());
+            let is_admin = lower.iter().any(|g| g.trim().trim_start_matches('/') == admin.to_lowercase());
             tx.execute("UPDATE users SET is_admin = ?2 WHERE id = ?1", params![uid, is_admin as i64]).unwrap();
         }
     }
@@ -381,7 +390,7 @@ const MAX_SYNCED_GROUPS: usize = 100;
 
 /// Normalizes a provider group name, or returns None if it shouldn't become a Lantern group.
 /// Keycloak sends paths like "/ops"; the leading slash is dropped.
-fn clean_group_name(g: &str, prefix: Option<&str>) -> Option<String> {
+fn clean_group_name(g: &str, prefix: &str) -> Option<String> {
     let name = g.trim().trim_start_matches('/').trim();
     if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
         return None;
@@ -389,10 +398,8 @@ fn clean_group_name(g: &str, prefix: Option<&str>) -> Option<String> {
     if name.eq_ignore_ascii_case(db::ALL_GROUP) {
         return None;
     }
-    if let Some(p) = prefix {
-        if !name.to_lowercase().starts_with(p) {
-            return None;
-        }
+    if !name.to_lowercase().starts_with(prefix) {
+        return None;
     }
     Some(name.to_string())
 }

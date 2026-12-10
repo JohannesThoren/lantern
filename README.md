@@ -95,15 +95,16 @@ How it behaves:
 
 - A user is created automatically on first sign-in and matched on the provider's subject (`sub`)
   from then on. An existing local account with the same name is **never** taken over; the SSO user gets a suffix.
-- If the provider sends a `groups` claim (in the ID token or from the userinfo endpoint), Lantern
-  **creates the groups automatically** the first time someone signs in with them, and syncs the user's
-  memberships on every sign-in. You only give the groups access under **Admin → Categories**.
-  SSO-created groups are marked **SSO** under **Admin → Groups**.
-- The provider is the source of truth for SSO users: memberships set by hand are replaced at the next sign-in.
-  Without a `groups` claim, groups are managed by hand under **Admin → Users**.
-- Set `LANTERN_OIDC_GROUP_PREFIX=lantern-` to only take groups whose name starts with that prefix,
-  so the rest of your directory doesn't end up in Lantern. Set `LANTERN_OIDC_CREATE_GROUPS=false` to only
-  match groups that already exist in Lantern. Keycloak-style paths (`/ops`) lose the leading slash.
+- **Group sync needs a prefix.** Set `LANTERN_OIDC_GROUP_PREFIX`, e.g. `lantern-`. Without it, the
+  provider's groups are ignored and groups are managed by hand under **Admin → Users**.
+- With a prefix, every provider group starting with it (from the `groups` claim in the ID token or the
+  userinfo endpoint) is **created automatically** the first time someone signs in with it, and the user's
+  memberships in those groups are synced on every sign-in. You only give the groups access under
+  **Admin → Categories**. SSO-created groups are marked **SSO** under **Admin → Groups**.
+- The provider owns the prefixed groups: memberships in them set by hand are replaced at the next sign-in.
+  Groups without the prefix are never touched, so you can still add SSO users to them by hand.
+- Set `LANTERN_OIDC_CREATE_GROUPS=false` to only match prefixed groups that already exist in Lantern.
+  Keycloak-style paths (`/lantern-ops`) lose the leading slash.
 - Members of `LANTERN_OIDC_ADMIN_GROUP` become admins (and lose admin when removed from it).
 - Two-factor for SSO users is handled by the provider. Lantern's own MFA applies to local accounts only.
 - Set `LANTERN_LOCAL_LOGIN=false` to hide the username/password form. Keep a way back in: if the
@@ -142,8 +143,8 @@ All configuration is through environment variables.
 | `LANTERN_OIDC_SCOPES` | `openid profile email groups` | Requested scopes |
 | `LANTERN_OIDC_GROUPS_CLAIM` | `groups` | Claim that holds the user's groups |
 | `LANTERN_OIDC_ADMIN_GROUP` | – | Provider group whose members become admins |
-| `LANTERN_OIDC_CREATE_GROUPS` | `true` | Create Lantern groups for new provider groups at sign-in |
-| `LANTERN_OIDC_GROUP_PREFIX` | – | Only sync provider groups starting with this prefix (case-insensitive) |
+| `LANTERN_OIDC_CREATE_GROUPS` | `true` | Create Lantern groups for new prefixed provider groups at sign-in |
+| `LANTERN_OIDC_GROUP_PREFIX` | – | **Required for group sync.** Provider groups starting with this prefix are synced (case-insensitive) |
 
 ## Running in production
 
