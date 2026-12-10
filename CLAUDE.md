@@ -13,6 +13,7 @@ The UI language is **English**.
 ```bash
 LANTERN_ADMIN_PASSWORD=devpassword cargo run          # dev server on :8080 (data in ./data)
 cargo build                                       # must build with zero warnings
+cargo clippy                                      # must pass: unwrap/expect are denied
 CC_x86_64_unknown_linux_musl=musl-gcc \
   cargo build --release --target x86_64-unknown-linux-musl   # static binary, as in Docker
 docker compose up -d --build                      # production-like run
@@ -39,6 +40,7 @@ and, for UI changes, by looking at the page in a browser.
   re-checks with the provider every `recheck_secs` (one request per session claims the check), re-syncs
   groups, and deletes the session when the provider rejects the token.
 - `articles.rs`, `files.rs`, `admin.rs` – handlers.
+- `error.rs` – `AppError`/`AppResult`: unexpected errors are logged and answered with a plain 500.
 - `md.rs` – Markdown → HTML. Code blocks are pulled out, highlighted with syntect, replaced by a
   nonce placeholder, the rest is sanitized with ammonia, then the highlighted blocks are put back.
 - `views.rs` – every page and partial (maud). Partials for htmx return a fragment, not a full page.
@@ -58,6 +60,11 @@ Run Argon2 hashing in `tokio::task::spawn_blocking`.
   `PreEscaped` for output of `md::render` or HTML you built yourself with escaped input.
 - **Every save creates a revision.** Updates use optimistic locking (`WHERE version = ?`);
   a mismatch must show a conflict, never overwrite.
+- **No `unwrap()` or `expect()` anywhere, ever** – not in handlers, startup code, tests or `Lazy` statics.
+  Handlers return `AppResult` (`error.rs`) and use `?`; startup errors print a message and exit.
+  Lock the database with `st.conn()`, which recovers from a poisoned mutex instead of panicking.
+  Non-panicking fallbacks (`unwrap_or`, `unwrap_or_default`, `unwrap_or_else`) are fine.
+  Enforced with `#![deny(clippy::unwrap_used, clippy::expect_used)]` in `main.rs`; run `cargo clippy`.
 - **Keep it minimal.** No new JS dependencies; prefer htmx attributes. No inline `<script>` or
   external hosts (the CSP forbids them). Pure-Rust crates preferred so the musl build stays simple
   (syntect uses `regex-fancy`, not onig, for this reason).
@@ -78,7 +85,12 @@ Run Argon2 hashing in `tokio::task::spawn_blocking`.
 - The ID token is not signature-checked: it comes straight from the token endpoint over TLS
   (OIDC Core 3.1.3.7). Never accept an ID token from the browser.
 - SSO users have no password and no local MFA; `LANTERN_REQUIRE_MFA` only applies to local accounts.
-- `groups.source` was added after the first schema via `ALTER TABLE` in `db::open` (error ignored if it exists).
-  New columns need the same treatment, since there is no migration framework.
+- Columns added after the first schema are listed in `added` in `db::open` and created only if missing
+  (checked with `pragma_table_info`). New columns go there, since there is no migration framework.
 - SSO refresh tokens are stored in the `sessions` table. Treat the database as a secret.
+- Sign-in throttling is per account (`users.login_fails`, `locked_until`): wrong passwords *and* wrong MFA codes
+  count, and the counter resets only after a complete sign-in. TOTP codes are single-use (`totp_last_step`).
+- Render Markdown **after** releasing the database lock. Articles are capped at `articles::MAX_CONTENT`.
+- Versions are permission-checked against the category they were saved in (`revisions.category_id`).
+- See `SECURITY.md` for the audit and what was accepted as out of scope.
 - Data is not encrypted at rest by design; the README tells operators to use disk encryption.

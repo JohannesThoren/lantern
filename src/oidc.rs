@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::{self, new_token};
 use crate::db;
+use crate::error::AppResult;
 use crate::AppState;
 
 const STATE_COOKIE: &str = "lantern_oidc";
@@ -49,6 +50,15 @@ impl OidcConfig {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let issuer = var("LANTERN_OIDC_ISSUER")?;
         let client_id = var("LANTERN_OIDC_CLIENT_ID")?;
+        // The ID token's signature isn't checked; TLS to the provider is what proves it is genuine.
+        // So plain HTTP is only accepted for a provider on this machine (development).
+        let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+            .iter()
+            .any(|p| issuer.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/'])));
+        if !issuer.starts_with("https://") && !loopback {
+            eprintln!("[lantern] LANTERN_OIDC_ISSUER must use https:// – SSO disabled.");
+            return None;
+        }
         let Some(public) = var("LANTERN_PUBLIC_URL") else {
             eprintln!("[lantern] LANTERN_OIDC_ISSUER is set but LANTERN_PUBLIC_URL is missing – SSO disabled.");
             return None;
@@ -88,13 +98,13 @@ pub struct Oidc {
 }
 
 impl Oidc {
-    pub fn new(cfg: OidcConfig) -> Self {
+    pub fn new(cfg: OidcConfig) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap();
-        Oidc { cfg, http, disco: tokio::sync::OnceCell::new() }
+            .map_err(|e| format!("HTTP client: {e}"))?;
+        Ok(Oidc { cfg, http, disco: tokio::sync::OnceCell::new() })
     }
 
     async fn discovery(&self) -> Result<Discovery, String> {
@@ -136,24 +146,23 @@ fn fail(st: &AppState, msg: &str) -> Response {
 }
 
 /// GET /login/oidc – send the browser to the provider.
-pub async fn start(State(st): State<AppState>, jar: CookieJar) -> Response {
-    let Some(oidc) = st.oidc.clone() else { return Redirect::to("/login").into_response() };
+pub async fn start(State(st): State<AppState>, jar: CookieJar) -> AppResult {
+    let Some(oidc) = st.oidc.clone() else { return Ok(Redirect::to("/login").into_response()) };
     let d = match oidc.discovery().await {
         Ok(d) => d,
-        Err(e) => return fail(&st, &e),
+        Err(e) => return Ok(fail(&st, &e)),
     };
     let state = new_token();
     let nonce = new_token();
     let verifier = format!("{}{}", new_token(), new_token());
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     {
-        let conn = st.db.lock().unwrap();
-        conn.execute("DELETE FROM oidc_logins WHERE expires_at < ?1", [db::now()]).unwrap();
+        let conn = st.conn();
+        conn.execute("DELETE FROM oidc_logins WHERE expires_at < ?1", [db::now()])?;
         conn.execute(
             "INSERT INTO oidc_logins(state, verifier, nonce, expires_at) VALUES (?1, ?2, ?3, ?4)",
             params![state, verifier, nonce, db::now() + STATE_SECS],
-        )
-        .unwrap();
+        )?;
     }
     let c = &oidc.cfg;
     let sep = if d.authorization_endpoint.contains('?') { '&' } else { '?' };
@@ -175,7 +184,7 @@ pub async fn start(State(st): State<AppState>, jar: CookieJar) -> Response {
         .secure(st.secure_cookies)
         .max_age(time::Duration::seconds(STATE_SECS))
         .build();
-    (jar.add(cookie), Redirect::to(&url)).into_response()
+    Ok((jar.add(cookie), Redirect::to(&url)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -201,51 +210,49 @@ fn str_list(v: Option<&Value>) -> Option<Vec<String>> {
 }
 
 /// GET /login/oidc/callback – the provider sends the browser back here.
-pub async fn callback(State(st): State<AppState>, jar: CookieJar, Query(q): Query<CallbackQ>) -> Response {
-    let Some(oidc) = st.oidc.clone() else { return Redirect::to("/login").into_response() };
+pub async fn callback(State(st): State<AppState>, jar: CookieJar, Query(q): Query<CallbackQ>) -> AppResult {
+    let Some(oidc) = st.oidc.clone() else { return Ok(Redirect::to("/login").into_response()) };
     let browser_state = jar.get(STATE_COOKIE).map(|c| c.value().to_string());
     let jar = jar.remove(Cookie::build(STATE_COOKIE).path("/login/oidc").build());
     if let Some(e) = q.error {
-        let msg = q.error_description.unwrap_or(e);
-        return (jar, fail(&st, &msg)).into_response();
+        // Anyone can link to this URL, so the provider's free text is logged, not shown.
+        db::tracing_log(&format!("provider error: {e}: {}", q.error_description.unwrap_or_default()));
+        let code: String = e.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
+        return Ok((jar, fail(&st, &format!("the provider refused the sign-in ({code})"))).into_response());
     }
     let (Some(code), Some(state)) = (q.code, q.state) else {
-        return (jar, fail(&st, "missing code or state")).into_response();
+        return Ok((jar, fail(&st, "missing code or state")).into_response());
     };
     if browser_state.as_deref() != Some(state.as_str()) {
-        return (jar, fail(&st, "the sign-in was started in another browser, please try again")).into_response();
+        return Ok((jar, fail(&st, "the sign-in was started in another browser, please try again")).into_response());
     }
     let row: Option<(String, String)> = {
-        let conn = st.db.lock().unwrap();
+        let conn = st.conn();
         let r = conn
             .query_row(
                 "SELECT verifier, nonce FROM oidc_logins WHERE state = ?1 AND expires_at > ?2",
                 params![state, db::now()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()
-            .unwrap();
-        conn.execute("DELETE FROM oidc_logins WHERE state = ?1", [&state]).unwrap();
+            .optional()?;
+        conn.execute("DELETE FROM oidc_logins WHERE state = ?1", [&state])?;
         r
     };
     let Some((verifier, nonce)) = row else {
-        return (jar, fail(&st, "the sign-in attempt expired, please try again")).into_response();
+        return Ok((jar, fail(&st, "the sign-in attempt expired, please try again")).into_response());
     };
 
     match finish(&st, &oidc, &code, &verifier, &nonce).await {
         Ok((uid, tokens)) => {
-            let cookie = auth::create_session(&st, uid);
-            let conn = st.db.lock().unwrap();
-            conn.execute(
+            let cookie = auth::create_session(&st, uid)?;
+            st.conn().execute(
                 "UPDATE sessions SET oidc = 1, refresh_token = ?2, access_token = ?3, access_exp = ?4,
                  oidc_ok_at = ?5, oidc_checked_at = ?5 WHERE token = ?1",
                 params![cookie.value(), tokens.refresh, tokens.access, tokens.access_exp, db::now()],
-            )
-            .unwrap();
-            drop(conn);
-            (jar.add(cookie), Redirect::to("/")).into_response()
+            )?;
+            Ok((jar.add(cookie), Redirect::to("/")).into_response())
         }
-        Err(e) => (jar, fail(&st, &e)).into_response(),
+        Err(e) => Ok((jar, fail(&st, &e)).into_response()),
     }
 }
 
@@ -317,11 +324,11 @@ async fn finish(st: &AppState, oidc: &Oidc, code: &str, verifier: &str, nonce: &
     // Groups and username: ID token first, then userinfo.
     let mut groups = str_list(claims.get(&c.groups_claim));
     let mut name = claims["preferred_username"].as_str().or(claims["email"].as_str()).map(String::from);
-    if groups.is_none() || name.is_none() {
-        if let (Some(ui), Some(at)) = (&d.userinfo_endpoint, tok["access_token"].as_str()) {
-            if let Ok(r) = oidc.http.get(ui).bearer_auth(at).send().await {
-                if let Ok(info) = r.json::<Value>().await {
-                    if info["sub"].as_str() == Some(&sub) {
+    if (groups.is_none() || name.is_none())
+        && let (Some(ui), Some(at)) = (&d.userinfo_endpoint, tok["access_token"].as_str())
+            && let Ok(r) = oidc.http.get(ui).bearer_auth(at).send().await
+                && let Ok(info) = r.json::<Value>().await
+                    && info["sub"].as_str() == Some(&sub) {
                         if groups.is_none() {
                             groups = str_list(info.get(&c.groups_claim));
                         }
@@ -329,12 +336,11 @@ async fn finish(st: &AppState, oidc: &Oidc, code: &str, verifier: &str, nonce: &
                             name = info["preferred_username"].as_str().or(info["email"].as_str()).map(String::from);
                         }
                     }
-                }
-            }
-        }
-    }
     let name = name.unwrap_or_else(|| sub.clone());
-    let uid = upsert_user(st, &oidc.cfg, &sub, &name, groups.as_deref());
+    let uid = upsert_user(st, &oidc.cfg, &sub, &name, groups.as_deref()).map_err(|e| {
+        db::tracing_log(&format!("could not save SSO user: {e}"));
+        "could not save the user".to_string()
+    })?;
     if tok["refresh_token"].is_null() {
         db::tracing_log("provider sent no refresh token; SSO sessions end when the access token expires (add offline_access to LANTERN_OIDC_SCOPES if your provider needs it)");
     }
@@ -343,17 +349,22 @@ async fn finish(st: &AppState, oidc: &Oidc, code: &str, verifier: &str, nonce: &
 
 /// Finds the user by provider subject (never by username), or creates one.
 /// When the provider sends groups, memberships and admin role are synced.
-fn upsert_user(st: &AppState, cfg: &OidcConfig, sub: &str, name: &str, groups: Option<&[String]>) -> i64 {
-    let mut conn = st.db.lock().unwrap();
-    let tx = conn.transaction().unwrap();
+fn upsert_user(
+    st: &AppState,
+    cfg: &OidcConfig,
+    sub: &str,
+    name: &str,
+    groups: Option<&[String]>,
+) -> rusqlite::Result<i64> {
+    let mut conn = st.conn();
+    let tx = conn.transaction()?;
     let existing: Option<i64> = tx
         .query_row(
             "SELECT id FROM users WHERE auth_provider = 'oidc' AND external_id = ?1",
             [sub],
             |r| r.get(0),
         )
-        .optional()
-        .unwrap();
+        .optional()?;
     let uid = match existing {
         Some(id) => id,
         None => {
@@ -363,8 +374,7 @@ fn upsert_user(st: &AppState, cfg: &OidcConfig, sub: &str, name: &str, groups: O
             let mut n = 1;
             while tx
                 .query_row("SELECT 1 FROM users WHERE username = ?1", [&uname], |_| Ok(()))
-                .optional()
-                .unwrap()
+                .optional()?
                 .is_some()
             {
                 n += 1;
@@ -374,16 +384,15 @@ fn upsert_user(st: &AppState, cfg: &OidcConfig, sub: &str, name: &str, groups: O
                 "INSERT INTO users(username, password_hash, is_admin, auth_provider, external_id, created_at)
                  VALUES (?1, NULL, 0, 'oidc', ?2, ?3)",
                 params![uname, sub, db::now()],
-            )
-            .unwrap();
+            )?;
             tx.last_insert_rowid()
         }
     };
     if let Some(gs) = groups {
-        sync_groups(&tx, cfg, uid, gs);
+        sync_groups(&tx, cfg, uid, gs)?;
     }
-    tx.commit().unwrap();
-    uid
+    tx.commit()?;
+    Ok(uid)
 }
 
 /// Upper bound on groups taken from one sign-in, so a huge claim can't flood the groups table.
@@ -406,8 +415,8 @@ fn clean_group_name(g: &str, prefix: &str) -> Option<String> {
 }
 
 /// Syncs memberships in prefixed groups (creating missing ones) and the admin role from the provider's groups.
-fn sync_groups(tx: &rusqlite::Transaction, cfg: &OidcConfig, uid: i64, gs: &[String]) {
-    let lower: Vec<String> = gs.iter().map(|g| g.to_lowercase()).collect();
+fn sync_groups(tx: &rusqlite::Transaction, cfg: &OidcConfig, uid: i64, gs: &[String]) -> rusqlite::Result<()> {
+    let lower: Vec<String> = gs.iter().map(|g| g.trim().trim_start_matches('/').to_lowercase()).collect();
     // Group sync only runs with a prefix: only groups starting with it are owned by the provider.
     // Memberships in other groups are left alone, so they can still be managed by hand.
     if let Some(prefix) = cfg.group_prefix.as_deref() {
@@ -416,37 +425,31 @@ fn sync_groups(tx: &rusqlite::Transaction, cfg: &OidcConfig, uid: i64, gs: &[Str
                 let Some(name) = clean_group_name(g, prefix) else { continue };
                 let exists = tx
                     .query_row("SELECT 1 FROM groups WHERE lower(name) = lower(?1)", [&name], |_| Ok(()))
-                    .optional()
-                    .unwrap()
+                    .optional()?
                     .is_some();
                 if !exists {
-                    tx.execute("INSERT INTO groups(name, source) VALUES (?1, 'sso')", [&name]).unwrap();
+                    tx.execute("INSERT INTO groups(name, source) VALUES (?1, 'sso')", [&name])?;
                     db::tracing_log(&format!("created group '{name}' from {}", cfg.name));
                 }
             }
         }
-        for (gid, gname) in db::groups(tx) {
+        for (gid, gname) in db::groups(tx)? {
             let lname = gname.to_lowercase();
             if gname == db::ALL_GROUP || !lname.starts_with(prefix) {
                 continue;
             }
-            let member = lower.iter().any(|g| g.trim().trim_start_matches('/') == lname);
-            if member {
-                tx.execute(
-                    "INSERT OR IGNORE INTO user_groups(user_id, group_id) VALUES (?1, ?2)",
-                    params![uid, gid],
-                )
-                .unwrap();
+            if lower.contains(&lname) {
+                tx.execute("INSERT OR IGNORE INTO user_groups(user_id, group_id) VALUES (?1, ?2)", params![uid, gid])?;
             } else {
-                tx.execute("DELETE FROM user_groups WHERE user_id = ?1 AND group_id = ?2", params![uid, gid])
-                    .unwrap();
+                tx.execute("DELETE FROM user_groups WHERE user_id = ?1 AND group_id = ?2", params![uid, gid])?;
             }
         }
     }
     if let Some(admin) = &cfg.admin_group {
-        let is_admin = lower.iter().any(|g| g.trim().trim_start_matches('/') == admin.to_lowercase());
-        tx.execute("UPDATE users SET is_admin = ?2 WHERE id = ?1", params![uid, is_admin as i64]).unwrap();
+        let is_admin = lower.contains(&admin.trim().trim_start_matches('/').to_lowercase());
+        tx.execute("UPDATE users SET is_admin = ?2 WHERE id = ?1", params![uid, is_admin as i64])?;
     }
+    Ok(())
 }
 
 enum Recheck {
@@ -462,77 +465,83 @@ enum Recheck {
 /// `recheck_secs` and re-syncs groups and admin role, so a change at the provider takes effect while the
 /// user is signed in. Returns false if the session must end (it is then already deleted).
 pub async fn verify_session(st: &AppState, oidc: &Oidc, token: &str) -> bool {
+    match verify_session_inner(st, oidc, token).await {
+        Ok(keep) => keep,
+        Err(e) => {
+            // Fail closed: without the database the session can't be confirmed.
+            db::tracing_log(&format!("SSO re-check: database error: {e}"));
+            false
+        }
+    }
+}
+
+async fn verify_session_inner(st: &AppState, oidc: &Oidc, token: &str) -> rusqlite::Result<bool> {
     let c = &oidc.cfg;
     let now = db::now();
     type Row = (i64, Option<String>, Option<String>, Option<String>, i64, i64, i64);
-    let row: Option<Row> = {
-        let conn = st.db.lock().unwrap();
-        conn.query_row(
+    let row: Option<Row> = st
+        .conn()
+        .query_row(
             "SELECT s.user_id, u.external_id, s.refresh_token, s.access_token, s.access_exp, s.oidc_ok_at, s.oidc_checked_at
              FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?1",
             [token],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
-        .optional()
-        .unwrap()
-    };
-    let Some((uid, Some(sub), refresh, access, access_exp, ok_at, checked_at)) = row else { return false };
+        .optional()?;
+    let Some((uid, Some(sub), refresh, access, access_exp, ok_at, checked_at)) = row else { return Ok(false) };
     if now - ok_at < c.recheck_secs {
-        return true;
+        return Ok(true);
     }
     let stale = now - ok_at > c.max_offline_secs;
     // One request per session does the check; the others carry on with what is already known.
-    let claimed = now - checked_at >= RETRY_SECS && {
-        let conn = st.db.lock().unwrap();
-        conn.execute(
+    let claimed = now - checked_at >= RETRY_SECS
+        && st.conn().execute(
             "UPDATE sessions SET oidc_checked_at = ?2 WHERE token = ?1 AND oidc_checked_at = ?3",
             params![token, now, checked_at],
-        )
-        .unwrap()
-            == 1
-    };
+        )? == 1;
     if !claimed {
         if stale {
             end_session(st, token, "the provider has not confirmed the user for too long");
         }
-        return !stale;
+        return Ok(!stale);
     }
 
     match recheck(oidc, &sub, refresh, access, access_exp).await {
         Recheck::Valid { groups, tokens } => {
-            let mut conn = st.db.lock().unwrap();
-            let tx = conn.transaction().unwrap();
+            let mut conn = st.conn();
+            let tx = conn.transaction()?;
             if let Some(gs) = &groups {
-                sync_groups(&tx, c, uid, gs);
+                sync_groups(&tx, c, uid, gs)?;
             }
             if let Some(t) = tokens {
                 tx.execute(
                     "UPDATE sessions SET refresh_token = ?2, access_token = ?3, access_exp = ?4 WHERE token = ?1",
                     params![token, t.refresh, t.access, t.access_exp],
-                )
-                .unwrap();
+                )?;
             }
-            tx.execute("UPDATE sessions SET oidc_ok_at = ?2 WHERE token = ?1", params![token, now]).unwrap();
-            tx.commit().unwrap();
-            true
+            tx.execute("UPDATE sessions SET oidc_ok_at = ?2 WHERE token = ?1", params![token, now])?;
+            tx.commit()?;
+            Ok(true)
         }
         Recheck::Revoked(why) => {
             end_session(st, token, &why);
-            false
+            Ok(false)
         }
         Recheck::Unavailable(why) => {
             db::tracing_log(&format!("SSO re-check failed, will retry: {why}"));
             if stale {
                 end_session(st, token, "the provider has not confirmed the user for too long");
             }
-            !stale
+            Ok(!stale)
         }
     }
 }
 
 fn end_session(st: &AppState, token: &str, why: &str) {
     db::tracing_log(&format!("SSO session ended: {why}"));
-    st.db.lock().unwrap().execute("DELETE FROM sessions WHERE token = ?1", [token]).unwrap();
+    if let Err(e) = st.conn().execute("DELETE FROM sessions WHERE token = ?1", [token]) {
+        db::tracing_log(&format!("could not delete session: {e}"));
+    }
 }
 
 async fn recheck(oidc: &Oidc, sub: &str, refresh: Option<String>, access: Option<String>, access_exp: i64) -> Recheck {

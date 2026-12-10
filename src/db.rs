@@ -1,15 +1,15 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Result};
 
 pub const ALL_GROUP: &str = "everyone";
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
-pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
+pub fn open(path: &std::path::Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
         r#"
@@ -108,18 +108,31 @@ pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
         );
         "#,
     )?;
-    // Added after the first schema; ignore the error when the column already exists.
-    let _ = conn.execute("ALTER TABLE groups ADD COLUMN source TEXT NOT NULL DEFAULT 'local'", []);
-    // SSO sessions keep the provider's tokens so access can be re-checked while signed in.
-    for col in [
-        "oidc INTEGER NOT NULL DEFAULT 0",
-        "refresh_token TEXT",
-        "access_token TEXT",
-        "access_exp INTEGER NOT NULL DEFAULT 0",
-        "oidc_ok_at INTEGER NOT NULL DEFAULT 0",
-        "oidc_checked_at INTEGER NOT NULL DEFAULT 0",
-    ] {
-        let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
+    // Columns added after the first schema. There is no migration framework: a column is added
+    // only if it is missing, so this is safe to run on every start.
+    let added = [
+        ("groups", "source", "TEXT NOT NULL DEFAULT 'local'"),
+        // SSO sessions keep the provider's tokens so access can be re-checked while signed in.
+        ("sessions", "oidc", "INTEGER NOT NULL DEFAULT 0"),
+        ("sessions", "refresh_token", "TEXT"),
+        ("sessions", "access_token", "TEXT"),
+        ("sessions", "access_exp", "INTEGER NOT NULL DEFAULT 0"),
+        ("sessions", "oidc_ok_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("sessions", "oidc_checked_at", "INTEGER NOT NULL DEFAULT 0"),
+        // Sign-in throttling (wrong passwords and MFA codes) and TOTP replay protection.
+        ("users", "login_fails", "INTEGER NOT NULL DEFAULT 0"),
+        ("users", "locked_until", "INTEGER NOT NULL DEFAULT 0"),
+        ("users", "totp_last_step", "INTEGER NOT NULL DEFAULT 0"),
+    ];
+    for (table, col, def) in added {
+        let exists: bool = conn.query_row(
+            &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
+            [col],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])?;
+        }
     }
     conn.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [ALL_GROUP])?;
     Ok(conn)
@@ -132,88 +145,65 @@ pub struct User {
     pub is_admin: bool,
 }
 
-pub fn all_group_id(conn: &Connection) -> i64 {
-    conn.query_row("SELECT id FROM groups WHERE name = ?1", [ALL_GROUP], |r| r.get(0))
-        .unwrap()
+fn ids(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(p, |r| r.get(0))?;
+    rows.collect()
 }
 
-/// Gruppens id:n för användaren, inklusive den implicita gruppen "alla".
-pub fn user_group_ids(conn: &Connection, uid: i64) -> Vec<i64> {
-    let mut stmt = conn
-        .prepare("SELECT group_id FROM user_groups WHERE user_id = ?1")
-        .unwrap();
-    let mut ids: Vec<i64> = stmt
-        .query_map([uid], |r| r.get(0))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect();
-    ids.push(all_group_id(conn));
-    ids
+fn pairs(conn: &Connection, sql: &str) -> Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
+/// The user's group ids, including the implicit group "everyone".
+pub fn user_group_ids(conn: &Connection, uid: i64) -> Result<Vec<i64>> {
+    let mut ids = ids(conn, "SELECT group_id FROM user_groups WHERE user_id = ?1", [uid])?;
+    ids.push(conn.query_row("SELECT id FROM groups WHERE name = ?1", [ALL_GROUP], |r| r.get(0))?);
+    Ok(ids)
 }
 
 fn in_list(ids: &[i64]) -> String {
     ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
 }
 
-/// Kategorier användaren får läsa.
-pub fn readable_categories(conn: &Connection, user: &User) -> Vec<i64> {
-    let sql = if user.is_admin {
-        "SELECT id FROM categories".to_string()
-    } else {
-        format!(
-            "SELECT DISTINCT category_id FROM category_perms WHERE group_id IN ({})",
-            in_list(&user_group_ids(conn, user.id))
-        )
-    };
-    let mut stmt = conn.prepare(&sql).unwrap();
-    stmt.query_map([], |r| r.get(0))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+/// Categories the user may read.
+pub fn readable_categories(conn: &Connection, user: &User) -> Result<Vec<i64>> {
+    if user.is_admin {
+        return ids(conn, "SELECT id FROM categories", []);
+    }
+    let groups = in_list(&user_group_ids(conn, user.id)?);
+    ids(conn, &format!("SELECT DISTINCT category_id FROM category_perms WHERE group_id IN ({groups})"), [])
 }
 
-pub fn writable_categories(conn: &Connection, user: &User) -> Vec<i64> {
-    let sql = if user.is_admin {
-        "SELECT id FROM categories".to_string()
-    } else {
-        format!(
-            "SELECT DISTINCT category_id FROM category_perms WHERE can_write = 1 AND group_id IN ({})",
-            in_list(&user_group_ids(conn, user.id))
-        )
-    };
-    let mut stmt = conn.prepare(&sql).unwrap();
-    stmt.query_map([], |r| r.get(0))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+/// Categories the user may edit.
+pub fn writable_categories(conn: &Connection, user: &User) -> Result<Vec<i64>> {
+    if user.is_admin {
+        return ids(conn, "SELECT id FROM categories", []);
+    }
+    let groups = in_list(&user_group_ids(conn, user.id)?);
+    ids(
+        conn,
+        &format!("SELECT DISTINCT category_id FROM category_perms WHERE can_write = 1 AND group_id IN ({groups})"),
+        [],
+    )
 }
 
-pub fn can_read(conn: &Connection, user: &User, cat: i64) -> bool {
-    readable_categories(conn, user).contains(&cat)
+pub fn can_read(conn: &Connection, user: &User, cat: i64) -> Result<bool> {
+    Ok(readable_categories(conn, user)?.contains(&cat))
 }
 
-pub fn can_write(conn: &Connection, user: &User, cat: i64) -> bool {
-    writable_categories(conn, user).contains(&cat)
+pub fn can_write(conn: &Connection, user: &User, cat: i64) -> Result<bool> {
+    Ok(writable_categories(conn, user)?.contains(&cat))
 }
 
-pub fn categories(conn: &Connection) -> Vec<(i64, String)> {
-    let mut stmt = conn
-        .prepare("SELECT id, name FROM categories ORDER BY name")
-        .unwrap();
-    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+pub fn categories(conn: &Connection) -> Result<Vec<(i64, String)>> {
+    pairs(conn, "SELECT id, name FROM categories ORDER BY name")
 }
 
-pub fn groups(conn: &Connection) -> Vec<(i64, String)> {
-    let mut stmt = conn
-        .prepare("SELECT id, name FROM groups ORDER BY name = 'everyone' DESC, name")
-        .unwrap();
-    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+pub fn groups(conn: &Connection) -> Result<Vec<(i64, String)>> {
+    pairs(conn, "SELECT id, name FROM groups ORDER BY name = 'everyone' DESC, name")
 }
 
 pub struct Article {
@@ -227,7 +217,7 @@ pub struct Article {
     pub updated_at: i64,
 }
 
-pub fn get_article(conn: &Connection, id: i64) -> Option<Article> {
+pub fn get_article(conn: &Connection, id: i64) -> Result<Option<Article>> {
     conn.query_row(
         "SELECT a.id, a.title, a.category_id, c.name, a.content, a.version, u.username, a.updated_at
          FROM articles a JOIN categories c ON c.id = a.category_id
@@ -247,23 +237,23 @@ pub fn get_article(conn: &Connection, id: i64) -> Option<Article> {
         },
     )
     .optional()
-    .unwrap()
 }
 
-/// Skapar första admin om databasen saknar användare.
-pub fn bootstrap_admin(conn: &Connection, username: &str, password: &str) {
-    let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
-        .unwrap();
+/// Creates the first admin if the database has no users.
+pub fn bootstrap_admin(conn: &Connection, username: &str, password: &str) -> Result<()> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     if count == 0 {
-        let hash = crate::auth::hash_password(password);
+        let Some(hash) = crate::auth::hash_password(password) else {
+            tracing_log("could not hash the admin password");
+            return Ok(());
+        };
         conn.execute(
             "INSERT INTO users(username, password_hash, is_admin, created_at) VALUES (?1, ?2, 1, ?3)",
             params![username, hash, now()],
-        )
-        .unwrap();
+        )?;
         tracing_log(&format!("Created admin user '{username}'"));
     }
+    Ok(())
 }
 
 pub fn tracing_log(msg: &str) {

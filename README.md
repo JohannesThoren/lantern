@@ -158,6 +158,10 @@ All configuration is through environment variables.
 
 ## Running in production
 
+- **Security:** see [SECURITY.md](SECURITY.md) for the audit and the security model. Accounts are locked
+  for 1–15 minutes after 5 wrong passwords or MFA codes. An admin can unlock someone at once by setting
+  a new password for them. `LANTERN_OIDC_ISSUER` must be `https://`.
+
 - **Put it behind a reverse proxy with HTTPS** (nginx, Caddy, Traefik …) and set `LANTERN_SECURE_COOKIES=true`.
   The app checks that the `Origin` of every POST matches the `Host` header, so the proxy must pass `Host` through unchanged.
 - **Encryption at rest:** the app stores data unencrypted. Put the data folder on an encrypted disk
