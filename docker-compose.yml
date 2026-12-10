@@ -1,0 +1,30 @@
+services:
+  lantern:
+    build: .
+    image: lantern:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      # The address users open in the browser (needed for SSO redirects).
+      LANTERN_PUBLIC_URL: https://lantern.example.com
+      # Set to true when served over HTTPS (behind your reverse proxy).
+      LANTERN_SECURE_COOKIES: "true"
+
+      # First admin – only used on first start, when no users exist.
+      LANTERN_ADMIN_USER: admin
+      LANTERN_ADMIN_PASSWORD: change-me-now
+
+      # Force every local account to enable MFA at next sign-in.
+      LANTERN_REQUIRE_MFA: "false"
+
+      # --- Single sign-on (OIDC). Uncomment to enable. ---
+      # LANTERN_OIDC_ISSUER: https://auth.example.com/application/o/lantern
+      # LANTERN_OIDC_CLIENT_ID: lantern
+      # LANTERN_OIDC_CLIENT_SECRET: change-me
+      # LANTERN_OIDC_NAME: Authentik
+      # LANTERN_OIDC_ADMIN_GROUP: lantern-admins
+      # Hide the username/password form (SSO only):
+      # LANTERN_LOCAL_LOGIN: "false"
