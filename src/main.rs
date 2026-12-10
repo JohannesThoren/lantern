@@ -76,7 +76,12 @@ async fn main() {
     }
     let data_dir = PathBuf::from(std::env::var("LANTERN_DATA").unwrap_or_else(|_| "./data".into()));
     if let Err(e) = std::fs::create_dir_all(data_dir.join("files")) {
-        die(&format!("cannot create data directory {}: {e}", data_dir.display()));
+        let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            " – the folder must be writable by the user Lantern runs as (uid 10001 in Docker: sudo chown -R 10001:10001 <host folder>)"
+        } else {
+            ""
+        };
+        die(&format!("cannot create data directory {}: {e}{hint}", data_dir.display()));
     }
     let conn = db::open(&data_dir.join("lantern.db")).unwrap_or_else(|e| die(&format!("cannot open database: {e}")));
 

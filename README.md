@@ -138,7 +138,7 @@ All configuration is through environment variables.
 |---|---|---|
 | `LANTERN_ADMIN_PASSWORD` | – | Password for the first admin (min 8 chars). Required on first start unless SSO is configured; ignored afterwards |
 | `LANTERN_ADMIN_USER` | `admin` | Username for the first admin |
-| `LANTERN_DATA` | `./data` (`/data` in Docker) | Where the database and images are stored |
+| `LANTERN_DATA` | `./data` (`/data` in Docker) | Where the database and images are stored. In Docker it must be writable by uid 10001 (the compose file uses a named volume, which is) |
 | `LANTERN_ADDR` | `0.0.0.0:8080` | Listen address |
 | `LANTERN_SECURE_COOKIES` | `false` | Set to `true` when served over HTTPS |
 | `LANTERN_REQUIRE_MFA` | `false` | Require every local account to set up MFA before using the app |

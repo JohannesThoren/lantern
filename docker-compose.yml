@@ -6,7 +6,9 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      - ./data:/data
+      # Named volume: Docker gives it the image's owner (uid 10001) automatically.
+      # Using a host folder instead? Run: sudo chown -R 10001:10001 <folder>
+      - lantern-data:/data
     environment:
       # The address users open in the browser (needed for SSO redirects).
       LANTERN_PUBLIC_URL: https://lantern.example.com
@@ -30,3 +32,6 @@ services:
       # LANTERN_OIDC_RECHECK_SECONDS: "300"   # re-check signed-in SSO users this often
       # Hide the username/password form (SSO only):
       # LANTERN_LOCAL_LOGIN: "false"
+
+volumes:
+  lantern-data:
