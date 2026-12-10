@@ -21,6 +21,8 @@ use crate::AppState;
 
 const STATE_COOKIE: &str = "lantern_oidc";
 const STATE_SECS: i64 = 600;
+/// A failed re-check is retried at most this often per session.
+const RETRY_SECS: i64 = 15;
 
 pub struct OidcConfig {
     pub issuer: String,
@@ -35,6 +37,10 @@ pub struct OidcConfig {
     pub create_groups: bool,
     /// Only provider groups starting with this prefix are synced (e.g. "lantern-").
     pub group_prefix: Option<String>,
+    /// How often a signed-in SSO user is re-checked with the provider.
+    pub recheck_secs: i64,
+    /// How long a session survives while the provider can't be reached.
+    pub max_offline_secs: i64,
 }
 
 impl OidcConfig {
@@ -61,6 +67,8 @@ impl OidcConfig {
                 Some("false" | "0" | "no")
             ),
             group_prefix: var("LANTERN_OIDC_GROUP_PREFIX").map(|p| p.to_lowercase()),
+            recheck_secs: var("LANTERN_OIDC_RECHECK_SECONDS").and_then(|v| v.parse().ok()).unwrap_or(300).max(30),
+            max_offline_secs: var("LANTERN_OIDC_MAX_OFFLINE_SECONDS").and_then(|v| v.parse().ok()).unwrap_or(3600),
         })
     }
 }
@@ -225,12 +233,40 @@ pub async fn callback(State(st): State<AppState>, jar: CookieJar, Query(q): Quer
     };
 
     match finish(&st, &oidc, &code, &verifier, &nonce).await {
-        Ok(uid) => (jar.add(auth::create_session(&st, uid)), Redirect::to("/")).into_response(),
+        Ok((uid, tokens)) => {
+            let cookie = auth::create_session(&st, uid);
+            let conn = st.db.lock().unwrap();
+            conn.execute(
+                "UPDATE sessions SET oidc = 1, refresh_token = ?2, access_token = ?3, access_exp = ?4,
+                 oidc_ok_at = ?5, oidc_checked_at = ?5 WHERE token = ?1",
+                params![cookie.value(), tokens.refresh, tokens.access, tokens.access_exp, db::now()],
+            )
+            .unwrap();
+            drop(conn);
+            (jar.add(cookie), Redirect::to("/")).into_response()
+        }
         Err(e) => (jar, fail(&st, &e)).into_response(),
     }
 }
 
-async fn finish(st: &AppState, oidc: &Oidc, code: &str, verifier: &str, nonce: &str) -> Result<i64, String> {
+struct Tokens {
+    access: Option<String>,
+    refresh: Option<String>,
+    access_exp: i64,
+}
+
+impl Tokens {
+    fn from_response(tok: &Value, old_refresh: Option<String>) -> Self {
+        Tokens {
+            access: tok["access_token"].as_str().map(String::from),
+            // Providers that don't rotate refresh tokens leave it out of the refresh response.
+            refresh: tok["refresh_token"].as_str().map(String::from).or(old_refresh),
+            access_exp: tok["expires_in"].as_i64().map(|s| db::now() + s).unwrap_or(0),
+        }
+    }
+}
+
+async fn finish(st: &AppState, oidc: &Oidc, code: &str, verifier: &str, nonce: &str) -> Result<(i64, Tokens), String> {
     let d = oidc.discovery().await?;
     let c = &oidc.cfg;
     let mut form = vec![
@@ -298,7 +334,11 @@ async fn finish(st: &AppState, oidc: &Oidc, code: &str, verifier: &str, nonce: &
         }
     }
     let name = name.unwrap_or_else(|| sub.clone());
-    Ok(upsert_user(st, &oidc.cfg, &sub, &name, groups.as_deref()))
+    let uid = upsert_user(st, &oidc.cfg, &sub, &name, groups.as_deref());
+    if tok["refresh_token"].is_null() {
+        db::tracing_log("provider sent no refresh token; SSO sessions end when the access token expires (add offline_access to LANTERN_OIDC_SCOPES if your provider needs it)");
+    }
+    Ok((uid, Tokens::from_response(&tok, None)))
 }
 
 /// Finds the user by provider subject (never by username), or creates one.
@@ -340,46 +380,7 @@ fn upsert_user(st: &AppState, cfg: &OidcConfig, sub: &str, name: &str, groups: O
         }
     };
     if let Some(gs) = groups {
-        let lower: Vec<String> = gs.iter().map(|g| g.to_lowercase()).collect();
-        // Group sync only runs with a prefix: only groups starting with it are owned by the provider.
-        // Memberships in other groups are left alone, so they can still be managed by hand.
-        if let Some(prefix) = cfg.group_prefix.as_deref() {
-            if cfg.create_groups {
-                for g in gs.iter().take(MAX_SYNCED_GROUPS) {
-                    let Some(name) = clean_group_name(g, prefix) else { continue };
-                    let exists = tx
-                        .query_row("SELECT 1 FROM groups WHERE lower(name) = lower(?1)", [&name], |_| Ok(()))
-                        .optional()
-                        .unwrap()
-                        .is_some();
-                    if !exists {
-                        tx.execute("INSERT INTO groups(name, source) VALUES (?1, 'sso')", [&name]).unwrap();
-                        db::tracing_log(&format!("created group '{name}' from {}", cfg.name));
-                    }
-                }
-            }
-            for (gid, gname) in db::groups(&tx) {
-                let lname = gname.to_lowercase();
-                if gname == db::ALL_GROUP || !lname.starts_with(prefix) {
-                    continue;
-                }
-                let member = lower.iter().any(|g| g.trim().trim_start_matches('/') == lname);
-                if member {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO user_groups(user_id, group_id) VALUES (?1, ?2)",
-                        params![uid, gid],
-                    )
-                    .unwrap();
-                } else {
-                    tx.execute("DELETE FROM user_groups WHERE user_id = ?1 AND group_id = ?2", params![uid, gid])
-                        .unwrap();
-                }
-            }
-        }
-        if let Some(admin) = &cfg.admin_group {
-            let is_admin = lower.iter().any(|g| g.trim().trim_start_matches('/') == admin.to_lowercase());
-            tx.execute("UPDATE users SET is_admin = ?2 WHERE id = ?1", params![uid, is_admin as i64]).unwrap();
-        }
+        sync_groups(&tx, cfg, uid, gs);
     }
     tx.commit().unwrap();
     uid
@@ -402,4 +403,215 @@ fn clean_group_name(g: &str, prefix: &str) -> Option<String> {
         return None;
     }
     Some(name.to_string())
+}
+
+/// Syncs memberships in prefixed groups (creating missing ones) and the admin role from the provider's groups.
+fn sync_groups(tx: &rusqlite::Transaction, cfg: &OidcConfig, uid: i64, gs: &[String]) {
+    let lower: Vec<String> = gs.iter().map(|g| g.to_lowercase()).collect();
+    // Group sync only runs with a prefix: only groups starting with it are owned by the provider.
+    // Memberships in other groups are left alone, so they can still be managed by hand.
+    if let Some(prefix) = cfg.group_prefix.as_deref() {
+        if cfg.create_groups {
+            for g in gs.iter().take(MAX_SYNCED_GROUPS) {
+                let Some(name) = clean_group_name(g, prefix) else { continue };
+                let exists = tx
+                    .query_row("SELECT 1 FROM groups WHERE lower(name) = lower(?1)", [&name], |_| Ok(()))
+                    .optional()
+                    .unwrap()
+                    .is_some();
+                if !exists {
+                    tx.execute("INSERT INTO groups(name, source) VALUES (?1, 'sso')", [&name]).unwrap();
+                    db::tracing_log(&format!("created group '{name}' from {}", cfg.name));
+                }
+            }
+        }
+        for (gid, gname) in db::groups(tx) {
+            let lname = gname.to_lowercase();
+            if gname == db::ALL_GROUP || !lname.starts_with(prefix) {
+                continue;
+            }
+            let member = lower.iter().any(|g| g.trim().trim_start_matches('/') == lname);
+            if member {
+                tx.execute(
+                    "INSERT OR IGNORE INTO user_groups(user_id, group_id) VALUES (?1, ?2)",
+                    params![uid, gid],
+                )
+                .unwrap();
+            } else {
+                tx.execute("DELETE FROM user_groups WHERE user_id = ?1 AND group_id = ?2", params![uid, gid])
+                    .unwrap();
+            }
+        }
+    }
+    if let Some(admin) = &cfg.admin_group {
+        let is_admin = lower.iter().any(|g| g.trim().trim_start_matches('/') == admin.to_lowercase());
+        tx.execute("UPDATE users SET is_admin = ?2 WHERE id = ?1", params![uid, is_admin as i64]).unwrap();
+    }
+}
+
+enum Recheck {
+    /// The provider still accepts the user. Groups are `None` when the provider sent none.
+    Valid { groups: Option<Vec<String>>, tokens: Option<Tokens> },
+    /// The provider rejected the tokens: the user was disabled, logged out or their session ended.
+    Revoked(String),
+    /// The provider could not be reached or answered with a server error.
+    Unavailable(String),
+}
+
+/// Called on every request from an SSO session. Re-checks the user with the provider at most every
+/// `recheck_secs` and re-syncs groups and admin role, so a change at the provider takes effect while the
+/// user is signed in. Returns false if the session must end (it is then already deleted).
+pub async fn verify_session(st: &AppState, oidc: &Oidc, token: &str) -> bool {
+    let c = &oidc.cfg;
+    let now = db::now();
+    type Row = (i64, Option<String>, Option<String>, Option<String>, i64, i64, i64);
+    let row: Option<Row> = {
+        let conn = st.db.lock().unwrap();
+        conn.query_row(
+            "SELECT s.user_id, u.external_id, s.refresh_token, s.access_token, s.access_exp, s.oidc_ok_at, s.oidc_checked_at
+             FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?1",
+            [token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()
+        .unwrap()
+    };
+    let Some((uid, Some(sub), refresh, access, access_exp, ok_at, checked_at)) = row else { return false };
+    if now - ok_at < c.recheck_secs {
+        return true;
+    }
+    let stale = now - ok_at > c.max_offline_secs;
+    // One request per session does the check; the others carry on with what is already known.
+    let claimed = now - checked_at >= RETRY_SECS && {
+        let conn = st.db.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET oidc_checked_at = ?2 WHERE token = ?1 AND oidc_checked_at = ?3",
+            params![token, now, checked_at],
+        )
+        .unwrap()
+            == 1
+    };
+    if !claimed {
+        if stale {
+            end_session(st, token, "the provider has not confirmed the user for too long");
+        }
+        return !stale;
+    }
+
+    match recheck(oidc, &sub, refresh, access, access_exp).await {
+        Recheck::Valid { groups, tokens } => {
+            let mut conn = st.db.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            if let Some(gs) = &groups {
+                sync_groups(&tx, c, uid, gs);
+            }
+            if let Some(t) = tokens {
+                tx.execute(
+                    "UPDATE sessions SET refresh_token = ?2, access_token = ?3, access_exp = ?4 WHERE token = ?1",
+                    params![token, t.refresh, t.access, t.access_exp],
+                )
+                .unwrap();
+            }
+            tx.execute("UPDATE sessions SET oidc_ok_at = ?2 WHERE token = ?1", params![token, now]).unwrap();
+            tx.commit().unwrap();
+            true
+        }
+        Recheck::Revoked(why) => {
+            end_session(st, token, &why);
+            false
+        }
+        Recheck::Unavailable(why) => {
+            db::tracing_log(&format!("SSO re-check failed, will retry: {why}"));
+            if stale {
+                end_session(st, token, "the provider has not confirmed the user for too long");
+            }
+            !stale
+        }
+    }
+}
+
+fn end_session(st: &AppState, token: &str, why: &str) {
+    db::tracing_log(&format!("SSO session ended: {why}"));
+    st.db.lock().unwrap().execute("DELETE FROM sessions WHERE token = ?1", [token]).unwrap();
+}
+
+async fn recheck(oidc: &Oidc, sub: &str, refresh: Option<String>, access: Option<String>, access_exp: i64) -> Recheck {
+    let c = &oidc.cfg;
+    let d = match oidc.discovery().await {
+        Ok(d) => d,
+        Err(e) => return Recheck::Unavailable(e),
+    };
+    let mut groups = None;
+    let mut tokens = None;
+    let access = if let Some(rt) = refresh {
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", rt.as_str()),
+            ("client_id", c.client_id.as_str()),
+        ];
+        if let Some(s) = &c.client_secret {
+            form.push(("client_secret", s.as_str()));
+        }
+        let r = match oidc.http.post(&d.token_endpoint).form(&form).send().await {
+            Ok(r) => r,
+            Err(e) => return Recheck::Unavailable(format!("token endpoint: {e}")),
+        };
+        let status = r.status();
+        if status.as_u16() == 400 || status.as_u16() == 401 {
+            return Recheck::Revoked(format!("provider rejected the refresh token ({status})"));
+        }
+        if !status.is_success() {
+            return Recheck::Unavailable(format!("token endpoint answered {status}"));
+        }
+        let tok: Value = match r.json().await {
+            Ok(v) => v,
+            Err(e) => return Recheck::Unavailable(format!("invalid token response ({e})")),
+        };
+        if let Some(claims) = tok["id_token"].as_str().and_then(decode_jwt_claims) {
+            let aud = str_list(claims.get("aud")).unwrap_or_default();
+            if claims["sub"].as_str() != Some(sub)
+                || claims["iss"].as_str().map(|s| s.trim_end_matches('/')) != Some(d.issuer.trim_end_matches('/'))
+                || !aud.iter().any(|a| a == &c.client_id)
+            {
+                return Recheck::Revoked("refreshed id_token does not match the session".into());
+            }
+            groups = str_list(claims.get(&c.groups_claim));
+        }
+        let t = Tokens::from_response(&tok, Some(rt.clone()));
+        let at = t.access.clone();
+        tokens = Some(t);
+        at
+    } else if access_exp == 0 || access_exp > db::now() {
+        access
+    } else {
+        return Recheck::Revoked("the access token expired and the provider sent no refresh token".into());
+    };
+
+    if groups.is_none() {
+        if let (Some(ui), Some(at)) = (&d.userinfo_endpoint, access) {
+            let r = match oidc.http.get(ui).bearer_auth(at).send().await {
+                Ok(r) => r,
+                Err(e) => return Recheck::Unavailable(format!("userinfo endpoint: {e}")),
+            };
+            let status = r.status();
+            if status.as_u16() == 401 || status.as_u16() == 403 {
+                return Recheck::Revoked(format!("provider rejected the access token ({status})"));
+            }
+            if !status.is_success() {
+                return Recheck::Unavailable(format!("userinfo endpoint answered {status}"));
+            }
+            let info: Value = match r.json().await {
+                Ok(v) => v,
+                Err(e) => return Recheck::Unavailable(format!("invalid userinfo response ({e})")),
+            };
+            if info["sub"].as_str() != Some(sub) {
+                return Recheck::Revoked("userinfo is for another user".into());
+            }
+            groups = str_list(info.get(&c.groups_claim));
+        } else if tokens.is_none() {
+            // Nothing could confirm the user: no refresh token and no userinfo endpoint.
+            return Recheck::Revoked("the provider offers no way to re-check the user".into());
+        }
+    }
+    Recheck::Valid { groups, tokens }
 }

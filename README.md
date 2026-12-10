@@ -105,6 +105,14 @@ How it behaves:
   Groups without the prefix are never touched, so you can still add SSO users to them by hand.
 - Set `LANTERN_OIDC_CREATE_GROUPS=false` to only match prefixed groups that already exist in Lantern.
   Keycloak-style paths (`/lantern-ops`) lose the leading slash.
+- **Access is re-checked while signed in.** Every `LANTERN_OIDC_RECHECK_SECONDS` (default 5 minutes)
+  Lantern refreshes the user's tokens with the provider and re-syncs groups and admin role. A user who
+  is removed from a group loses that access within that time; a user who is disabled or signed out at the
+  provider is signed out of Lantern. This needs a refresh token: some providers (Authentik, Entra ID)
+  only send one when `offline_access` is in `LANTERN_OIDC_SCOPES`. Without a refresh token the session
+  ends when the access token expires.
+- If the provider can't be reached, users stay signed in for `LANTERN_OIDC_MAX_OFFLINE_SECONDS`
+  (default 1 hour) after the last successful check, then they are signed out.
 - Members of `LANTERN_OIDC_ADMIN_GROUP` become admins (and lose admin when removed from it).
 - Two-factor for SSO users is handled by the provider. Lantern's own MFA applies to local accounts only.
 - Set `LANTERN_LOCAL_LOGIN=false` to hide the username/password form. Keep a way back in: if the
@@ -144,6 +152,8 @@ All configuration is through environment variables.
 | `LANTERN_OIDC_GROUPS_CLAIM` | `groups` | Claim that holds the user's groups |
 | `LANTERN_OIDC_ADMIN_GROUP` | – | Provider group whose members become admins |
 | `LANTERN_OIDC_CREATE_GROUPS` | `true` | Create Lantern groups for new prefixed provider groups at sign-in |
+| `LANTERN_OIDC_RECHECK_SECONDS` | `300` | How often a signed-in SSO user is re-checked with the provider (min 30) |
+| `LANTERN_OIDC_MAX_OFFLINE_SECONDS` | `3600` | How long SSO users stay signed in while the provider is unreachable |
 | `LANTERN_OIDC_GROUP_PREFIX` | – | **Required for group sync.** Provider groups starting with this prefix are synced (case-insensitive) |
 
 ## Running in production

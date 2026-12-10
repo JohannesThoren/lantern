@@ -110,6 +110,17 @@ pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
     )?;
     // Added after the first schema; ignore the error when the column already exists.
     let _ = conn.execute("ALTER TABLE groups ADD COLUMN source TEXT NOT NULL DEFAULT 'local'", []);
+    // SSO sessions keep the provider's tokens so access can be re-checked while signed in.
+    for col in [
+        "oidc INTEGER NOT NULL DEFAULT 0",
+        "refresh_token TEXT",
+        "access_token TEXT",
+        "access_exp INTEGER NOT NULL DEFAULT 0",
+        "oidc_ok_at INTEGER NOT NULL DEFAULT 0",
+        "oidc_checked_at INTEGER NOT NULL DEFAULT 0",
+    ] {
+        let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
+    }
     conn.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [ALL_GROUP])?;
     Ok(conn)
 }

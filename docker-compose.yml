@@ -27,5 +27,6 @@ services:
       # LANTERN_OIDC_NAME: Authentik
       # LANTERN_OIDC_ADMIN_GROUP: lantern-admins
       # LANTERN_OIDC_GROUP_PREFIX: lantern-   # required for group sync
+      # LANTERN_OIDC_RECHECK_SECONDS: "300"   # re-check signed-in SSO users this often
       # Hide the username/password form (SSO only):
       # LANTERN_LOCAL_LOGIN: "false"

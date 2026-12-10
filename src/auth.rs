@@ -81,6 +81,27 @@ impl FromRequestParts<AppState> for CurrentUser {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let Some(t) = token_from(parts) else { return Err(to_login(parts, "/login")) };
+        // SSO sessions are re-checked with the provider so revoked access ends while signed in.
+        let is_sso: bool = {
+            let conn = state.db.lock().unwrap();
+            conn.query_row("SELECT oidc = 1 FROM sessions WHERE token = ?1", [&t], |r| r.get(0))
+                .optional()
+                .unwrap()
+                .unwrap_or(false)
+        };
+        if is_sso {
+            let ok = match &state.oidc {
+                Some(oidc) => crate::oidc::verify_session(state, oidc, &t).await,
+                None => {
+                    // SSO was switched off: its sessions can no longer be checked.
+                    state.db.lock().unwrap().execute("DELETE FROM sessions WHERE token = ?1", [&t]).unwrap();
+                    false
+                }
+            };
+            if !ok {
+                return Err(to_login(parts, "/login"));
+            }
+        }
         let row = {
             let conn = state.db.lock().unwrap();
             conn.query_row(

@@ -35,6 +35,9 @@ and, for UI changes, by looking at the page in a browser.
   Group sync only runs when `LANTERN_OIDC_GROUP_PREFIX` is set. Provider groups with the prefix are
   created if missing (`groups.source = 'sso'`) and the user's memberships in prefixed groups follow the
   provider on every sign-in. Memberships in groups without the prefix are never touched.
+  SSO sessions store the provider's refresh/access token; `CurrentUser` calls `oidc::verify_session`, which
+  re-checks with the provider every `recheck_secs` (one request per session claims the check), re-syncs
+  groups, and deletes the session when the provider rejects the token.
 - `articles.rs`, `files.rs`, `admin.rs` – handlers.
 - `md.rs` – Markdown → HTML. Code blocks are pulled out, highlighted with syntect, replaced by a
   nonce placeholder, the rest is sanitized with ammonia, then the highlighted blocks are put back.
@@ -77,4 +80,5 @@ Run Argon2 hashing in `tokio::task::spawn_blocking`.
 - SSO users have no password and no local MFA; `LANTERN_REQUIRE_MFA` only applies to local accounts.
 - `groups.source` was added after the first schema via `ALTER TABLE` in `db::open` (error ignored if it exists).
   New columns need the same treatment, since there is no migration framework.
+- SSO refresh tokens are stored in the `sessions` table. Treat the database as a secret.
 - Data is not encrypted at rest by design; the README tells operators to use disk encryption.
