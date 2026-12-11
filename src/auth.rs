@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Johannes Thorén
+
 //! Sign-in: local accounts with TOTP MFA, sessions, the `CurrentUser`/`AdminUser` extractors,
 //! the account page, and the CSRF/security-header middleware. SSO lives in `oidc.rs`.
 

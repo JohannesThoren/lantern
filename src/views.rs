@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Johannes Thorén
+
 use axum::response::Html;
 use maud::{html, Markup, PreEscaped, DOCTYPE};
 

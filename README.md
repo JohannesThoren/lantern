@@ -218,3 +218,20 @@ static/
 [ammonia](https://github.com/rust-ammonia/ammonia) · [syntect](https://github.com/trishume/syntect) ·
 [argon2](https://github.com/RustCrypto/password-hashes) · [totp-rs](https://github.com/constantoine/totp-rs) ·
 [reqwest](https://github.com/seanmonstar/reqwest) (rustls)
+
+## License
+
+Lantern is free software, licensed under the
+[GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).
+
+In short:
+
+- You may use, study, change and share Lantern, also commercially.
+- If you share Lantern or a changed version, you must share the full source code under the same license.
+- If you run a changed version as a service that other people use over a network, you must offer
+  those users the source code of your version. Running it as a web app does not get around the license.
+- The license can never be taken away from code that has already been released under it.
+
+The full terms are in [LICENSE](LICENSE). The vendored `static/htmx.min.js` is htmx, licensed under 0BSD.
+Rust dependencies use permissive licenses (MIT, Apache-2.0, BSD, ISC, MPL-2.0 and similar)
+that are compatible with the AGPL.

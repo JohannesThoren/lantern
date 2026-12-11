@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Johannes Thorén
+
 //! One error type for handlers. Anything unexpected (database, disk, a panicked blocking task)
 //! is logged with its cause and answered with a plain 500, so internals never reach the browser
 //! and one failed request never takes the server down.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Johannes Thorén
+
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 mod admin;

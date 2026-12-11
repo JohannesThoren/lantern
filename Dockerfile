@@ -15,6 +15,7 @@ RUN touch src/main.rs && cargo build --release
 
 # ---- Runtime: Alpine + one binary ----
 FROM alpine:3
+LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later"
 RUN addgroup -S -g 10001 lantern \
     && adduser -S -D -H -u 10001 -G lantern lantern \
     && mkdir /data && chown lantern:lantern /data

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Licensed under AGPL-3.0-or-later. See [LICENSE](LICENSE).
+- Docker: the default compose file uses a named data volume, and a permission error on the data folder now explains how to fix it.
+
 ## v0.1.0 – 2026-12-10
 
 First release.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Johannes Thorén
+
 //! Single sign-on through an OpenID Connect provider (Authentik, Keycloak, Entra ID,
 //! Google, Okta …). Authorization-code flow with PKCE, state and nonce.
 //!

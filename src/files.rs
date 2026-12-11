@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Johannes Thorén
+
 //! Bilder: uppladdning (klistra in / dra in) och utdelning med behörighetskontroll.
 
 use axum::body::Body;
